@@ -1,0 +1,34 @@
+namespace flash
+
+fn matches(data: [u8], a: u64, b: u64, query: [u8]) -> bool {
+    let i = 0u64
+    while i < query.len() {
+        let end = std.bytes.find_byte(query, i, query.len(), 0u8)
+        if end > i && std.bytes.find(data, a, b, query[i..end]) == b {
+            return false
+        }
+        i = end + 1
+    }
+    true
+}
+
+@export("flash_search")
+pub fn search(data: [u8], offsets: [u32], query: [u8], mut hits: [u32]) -> u64 {
+    let i = 0u64
+    let count = 0u64
+    while i + 1 < offsets.len() {
+        if matches(data, offsets[i].to_u64(), offsets[i+1].to_u64(), query) {
+            if count < hits.len() {
+                hits[count] = i.to_u32()
+            }
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+test "all terms in one name" {
+    assert matches(b"ab.txt", 0, 6, b"txt\x00ab")
+    assert !matches(b"ab.txt", 0, 2, b"txt")
+}

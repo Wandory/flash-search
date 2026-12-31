@@ -1,0 +1,17 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/flash
+/flash.h
+/*.png
+*.map
+*.gz
+*.zip
+*.tmp
+__pycache__/
+.venv/
