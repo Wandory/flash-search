@@ -23,6 +23,17 @@ sealed partial class Block : IDisposable {
     public readonly int Count,Length;
     [ThreadStatic] static MemoryStream scratch;
 
+    public string Parent(int i){return paths[i];}
+    public int SizeAt(int i){return (i+1<starts.Length?starts[i+1]:Count)-starts[i];}
+    public string[] Children(int d){
+        int end=starts[d]+SizeAt(d);
+        var names=new List<string>();
+        using(var view=mapping.CreateViewAccessor(0,0,MemoryMappedFileAccess.Read)){
+            var p=view.SafeMemoryMappedViewHandle.DangerousGetHandle();
+            for(int i=starts[d];i<end;i++)if(folders[i])names.Add(Name(p,i));
+        }
+        return names.ToArray();
+    }
     public Block(List<Folder> folders,string directory) {
         var dirs=folders.Where(d=>d.Size>0).ToArray();
         paths=dirs.Select(d=>d.Path.TrimEnd('\\')+"\\").ToArray();
@@ -168,9 +179,84 @@ class Catalog : IDisposable {
         f.Size=f.Items.Length;
         g.Change(f,true); map.Add(f.Path,f);Count+=f.Size;
     }
+
+    // Reuse the directory strings in mapped blocks. Only changed directories
+    // need a mutable Folder and a replacement block.
+    struct BaseDir { public long stamp; public Block block; public int slot; }
+    Dictionary<string,BaseDir> baseline=new Dictionary<string,BaseDir>(StringComparer.OrdinalIgnoreCase);
+    readonly List<Block> originals=new List<Block>();
+    readonly HashSet<string> shadow=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    public int Hidden {get;private set;}
+    public int BaseCount {get{return originals.Count;}}
+    public HashSet<string> HiddenPaths(){return new HashSet<string>(shadow,StringComparer.OrdinalIgnoreCase);}
+    public Block[] LiveBlocks(){return originals.Concat(Snapshot()).ToArray();}
+    static string Key(string p){return p.EndsWith(@"\")?p:p+@"\";}
+    static string Dir(string p){return p.Length==3?p:p.TrimEnd('\\');}
+    bool Known(string path){return map.ContainsKey(path)||(baseline.ContainsKey(Key(path))&&!shadow.Contains(Key(path)));}
+    string[] HideBase(string dir){
+        BaseDir entry;
+        var key=Key(dir);
+        if(!baseline.TryGetValue(key,out entry)||!shadow.Add(key))return null;
+        dirty=true;
+        if(entry.block==null)return null;
+        Hidden+=entry.block.SizeAt(entry.slot);
+        return entry.block.Children(entry.slot);
+    }
+    public void LoadBase(BinaryReader r){
+        var batch=new List<Folder>();
+        int size=0;
+        Action pack=()=>{
+            if(size==0)return;
+            var b=new Block(batch,Path.GetDirectoryName(file));
+            originals.Add(b);
+            for(int i=0;i<batch.Count;i++)baseline.Add(b.Parent(i),new BaseDir{block=b,slot=i,stamp=batch[i].Stamp});
+            size=0;batch.Clear();
+        };
+        int n=r.ReadInt32();
+        if(n<0 || n>10000000)throw new InvalidDataException();
+        baseline=new Dictionary<string,BaseDir>(n,StringComparer.OrdinalIgnoreCase);
+        for(int i=0;i<n;i++){
+            string path=r.ReadString();long time=r.ReadInt64();int len=r.ReadInt32();
+            if(len<0||len>10000000)throw new InvalidDataException();
+            if(len==0){baseline.Add(Key(path),new BaseDir{stamp=time});continue;}
+            var names=new string[len];var kids=new List<string>();
+            for(int j=0;j<len;j++){
+                var name=r.ReadString();
+                if(name.StartsWith("/",StringComparison.Ordinal)){name=name.Substring(1);kids.Add(name);}
+                names[j]=name;
+            }
+            batch.Add(new Folder{Path=path,Size=len,Stamp=time,Items=names,Children=kids.ToArray()});
+            size+=len;if(size>=24000)pack();
+        }
+        if(r.ReadInt32()!=1234567)throw new InvalidDataException();
+        pack();
+    }
+    public void VerifyBase(Action pump){
+        var elapsed=Stopwatch.StartNew();
+        var changes=map.Keys.ToArray();
+        foreach(var pair in baseline){
+            token.ThrowIfCancellationRequested();
+            if(elapsed.ElapsedMilliseconds>=900){pump();elapsed.Restart();}
+            if(shadow.Contains(pair.Key))continue;
+            Info info;
+            if(!GetFileAttributesExW(Extended(pair.Key),0,out info) || (info.flags&1040)!=16 ||
+                (((long)info.w2<<32)|info.w1)!=pair.Value.stamp)Refresh(Dir(pair.Key),false,n=>{});
+        }
+        foreach(var key in changes){
+            token.ThrowIfCancellationRequested();
+            Folder old;Info info;
+            if(!map.TryGetValue(key,out old))continue;
+            if(!GetFileAttributesExW(Extended(key),0,out info)||(info.flags&1040)!=16||
+                (((long)info.w2<<32)|info.w1)!=old.Stamp)Refresh(key,false,n=>{});
+        }
+    }
     void Drop(string path) {
         Folder f;
-        if(!map.TryGetValue(path,out f)) return;
+        if(!map.TryGetValue(path,out f)){
+            var kids=HideBase(path);
+            if(kids!=null)foreach(var kid in kids)Drop(Join(path,kid));
+            return;
+        }
         map.Remove(path);f.Owner.Change(f,false);Count-=f.Size;dirty=true;
         foreach(var name in f.Children) Drop(Join(path,name));
     }
@@ -208,6 +294,10 @@ class Catalog : IDisposable {
                 } while(FindNextFileW(h,out e));
                 if(Marshal.GetLastWin32Error()!=18) {skipped++;continue;}
             } finally {FindClose(h);}
+            if(old==null){
+                var previous=HideBase(dir);
+                if(previous!=null)foreach(string gone in previous.Except(children,StringComparer.Ordinal))Drop(Join(dir,gone));
+            }
             if(old!=null) {
                 foreach(string gone in old.Children.Except(children,StringComparer.Ordinal)) Drop(Join(dir,gone));
                 old.Owner.Change(old,false);map.Remove(dir);Count-=old.Size;
@@ -216,15 +306,17 @@ class Catalog : IDisposable {
             dirty=true;
             foreach(string name in children) {
                 string child=Join(dir,name);
-                if(full || !map.ContainsKey(child)) stack.Push(child);
+                if(full || !Known(child)) stack.Push(child);
             }
         }
     }
     void Queue(string path) {
+
         int i=path.LastIndexOf('\\');
         if(i<0) return;
         string parent=path.Substring(0,i==2?3:i);
         if(file!=null && parent.Equals(Path.GetDirectoryName(file),StringComparison.OrdinalIgnoreCase)) return;
+        if(pending.Count>8192){verify=true;return;}
         pending[parent]=true;
     }
     public void Watch() {
@@ -235,17 +327,21 @@ class Catalog : IDisposable {
             w.Created+=(s,e)=>Queue(e.FullPath);
             w.Deleted+=(s,e)=>Queue(e.FullPath);
             w.Renamed+=(s,e)=>{Queue(e.OldFullPath);Queue(e.FullPath);};
-            w.Error+=(s,e)=>verify=true;
+            w.Error+=(s,e)=>{verify=true;if(!(e.GetException() is InternalBufferOverflowException))Interlocked.Increment(ref unwatched);};
             w.EnableRaisingEvents=true;
         } catch {unwatched++;}
     }
     public bool Update(Action<int> report) {
         bool changed=verify;verify=false;
         if(changed) foreach(var r in roots) Refresh(r,true,report);
+        return Drain() || changed;
+    }
+    public bool Drain(){
+        bool changed=false;
         foreach(var path in pending.Keys) {
             bool ignored;
-            if(pending.TryRemove(path,out ignored) && map.ContainsKey(path)) {
-                Refresh(path,false,report);changed=true;
+            if(pending.TryRemove(path,out ignored) && Known(path)) {
+                Refresh(path,false,n=>{});changed=true;
             }
         }
         return changed;
@@ -253,7 +349,8 @@ class Catalog : IDisposable {
     public bool Load() {
         if(file==null || !File.Exists(file)) return false;
         try {
-            using(var r=new BinaryReader(new GZipStream(File.OpenRead(file),CompressionMode.Decompress))) {
+            using(var stream=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete))
+            using(var r=new BinaryReader(new BufferedStream(new GZipStream(stream,CompressionMode.Decompress),131072))) {
                 if(r.ReadString()!="Flash3"+string.Join("|",roots)) return false;
                 int n=r.ReadInt32();
                 for(int i=0;i<n;i++) {
@@ -300,11 +397,12 @@ class Catalog : IDisposable {
     }
     public void Dispose() {
         foreach(var w in watchers) w.Dispose();
+        foreach(var b in originals)b.Dispose();
         foreach(var weak in blocks) {
             Block b;
             if(weak.TryGetTarget(out b)) b.Dispose();
         }
-        blocks.Clear();
+        blocks.Clear();originals.Clear();baseline.Clear();map.Clear();groups.Clear();
     }
 }
 

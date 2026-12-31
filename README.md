@@ -34,7 +34,9 @@ For another MCP client, choose stdio and set the command to the absolute path of
 
 ## Keeping the index fresh
 
-Run `.\FlashMcp.exe --refresh` to rescan the same roots after changes. Running `--index` again replaces the list of roots. Search calls use the last saved snapshot and reload it when its timestamp changes. Indexing is a local CLI operation and is unavailable to agents through MCP.
+The first tool call loads the saved index. A background worker checks directory timestamps after loading, then every 30 minutes while active. It also batches Windows notifications for creates, deletes and renames about every 750 ms. Searches use the latest published results without waiting for a scan. Changes may take longer during heavy activity. Check `index_status` for `checking`, `watching` or `degraded` and the last completed check. If watching is unavailable, the fallback interval is five minutes.
+
+Live updates stay in memory. Run `.\FlashMcp.exe --refresh` to rebuild the on-disk snapshot after large changes. Running `--index` again replaces the list of roots. Both commands are local only.
 
 ## Tools
 

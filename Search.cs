@@ -56,7 +56,7 @@ sealed partial class Block {
             name.IndexOf(term,StringComparison.OrdinalIgnoreCase)>=0?3:4;
         return rank*4+(link?0:app?1:2);
     }
-    public static int Ranked(Block[] blocks,string term,int filter,int sort,List<string> output,HashSet<string> directories,Func<bool> stale,Func<string,string,bool> accept=null){
+    public static int Ranked(Block[] blocks,string term,int filter,int sort,List<string> output,HashSet<string> directories,Func<bool> stale,Func<string,string,bool> accept=null,int baseCount=0,HashSet<string> hidden=null){
         term=term.Trim();
         var query=Encoding.UTF8.GetBytes(string.Join("\0",term.ToUpperInvariant().Split((char[])null,StringSplitOptions.RemoveEmptyEntries)));
         int workers=blocks.Length<12?1:3;
@@ -89,6 +89,7 @@ sealed partial class Block {
                         bool link=Link(ext),app=App(ext);
                         if((filter==1&&!link)||(filter==2&&!app))continue;
                         while(dir+1<b.starts.Length && b.starts[dir+1]<=k)dir++;
+                        if(j<baseCount && hidden.Contains(b.paths[dir]))continue;
                         if(accept!=null && !accept(b.paths[dir],name))continue;
                         int rank=term.Length==0?best.count:Score(name,term,dot,link,app);
                         best.Add(new Match{Name=name,Dir=b.paths[dir],Rank=rank,Ext=ext});
